@@ -54,8 +54,17 @@ The server starts on `http://localhost:8742`.
 | :--- | :--- | :--- |
 | `PORT` | `8742` | Server port |
 | `AUTH_TOKEN` | — | Optional API key for authentication |
-| `BROWSER_LIMIT` | `20` | Max concurrent browser pages |
-| `TIMEOUT` | `60000` | Solve timeout in ms |
+| `BROWSER_LIMIT` | `4` | Max concurrent solves (pages in flight). Each is a Chromium renderer, ~80–150 MB — keep it 4 on small instances, raise only with RAM |
+| `MAX_QUEUE` | `8` | Solves allowed to wait in the queue before `429` (see `Retry-After`-style `retry: true`) |
+| `TIMEOUT` | `30000` | Whole-request deadline in ms, queue wait + load + solve |
+| `PAGE_POOL_SIZE` | `1` | Idle pages kept warm. Each idle page is a renderer; 0 disables the pool |
+| `MAX_RSS_MB` | `0` (off) | Refuse new solves with `429` when process RSS exceeds this many MiB |
+| `CACHE_TTL_MS` | `1800000` | IUAM `cf_clearance` cache TTL (Turnstile tokens are never cached) |
+| `CACHE_MAX_ENTRIES` | `500` | Bound on the clearance cache (LRU) |
+| `HEADLESS` | `0` | `1` runs headless (faster/less RAM; CF may detect) — tests/CI use this |
+| `DISABLE_XVFB` | `0` | `1` skips Xvfb (use when a display exists or with `HEADLESS=1`) |
+| `CHROME_DATA_DIR` | — | Directory for Chrome profile/user data |
+| `CHROME_PATH` | auto | Path to the Chrome/Chromium binary (chrome-launcher) |
 
 ---
 

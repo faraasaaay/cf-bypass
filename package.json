@@ -5,7 +5,8 @@
   "homepage": "https://cantarellasolver.me",
   "scripts": {
     "start": "bun src/index.ts",
-    "test": "bun src/tests/test.ts"
+    "test": "bun test",
+    "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
     "chrome-launcher": "^1.1.2",

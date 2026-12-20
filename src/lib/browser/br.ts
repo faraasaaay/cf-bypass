@@ -1,118 +1,27 @@
-import { Browser, Page } from 'rebrowser-puppeteer-core';
+import type { Browser, Page } from 'rebrowser-puppeteer-core';
 import { createCursor, GhostCursor } from 'ghost-cursor';
 import kill from 'tree-kill';
 
-async function checkTurnstile({ page }: { page: Page }): Promise<boolean> {
-    return new Promise(async (resolve) => {
-        const guard = setTimeout(() => { resolve(false) }, 1000);
-        try {
-            const coords: any[] = await page.evaluate(() => {
-                const results: any[] = [];
-
-                const inputs = document.querySelectorAll('[name="cf-turnstile-response"]');
-                if (inputs.length > 0) {
-                    for (const el of inputs) {
-                        const parent = el.parentElement;
-                        if (parent) {
-                            const box = parent.getBoundingClientRect();
-                            if (box.width > 0 && box.height > 0) {
-                                results.push({ x: box.x + 30, y: box.y + box.height / 2 });
-                            }
-                        }
-                    }
-                    if (results.length > 0) return results;
-                }
-
-                for (const item of document.querySelectorAll('div')) {
-                    const rect = item.getBoundingClientRect();
-                    if (rect.width > 290 && rect.width <= 310 && !item.querySelector('*')) {
-                        results.push({ x: rect.x + 30, y: rect.y + rect.height / 2 });
-                    }
-                }
-                return results;
-            });
-
-            for (const c of coords) {
-                try { await page.mouse.click(c.x, c.y); } catch { }
-            }
-            clearTimeout(guard);
-            resolve(coords.length > 0);
-        } catch {
-            clearTimeout(guard);
-            resolve(false);
-        }
-    });
-}
-
-interface PageControllerOptions {
-    browser: Browser;
-    page: Page & { realCursor?: GhostCursor; realClick?: GhostCursor["click"] };
-    proxy: any;
-    turnstile: boolean;
-    xvfbsession: any;
-    pid: number;
-    plugins: any[];
-    killProcess?: boolean;
-    chrome?: any;
-}
-
-async function pageController({ browser, page, proxy, turnstile, xvfbsession, pid, plugins, killProcess = false, chrome }: PageControllerOptions) {
-
-    let solveStatus = turnstile;
-
-    page.on('close', () => {
-        solveStatus = false;
-    });
-
-    browser.on('disconnected', async () => {
-        solveStatus = false;
-        if (killProcess === true) {
-            if (xvfbsession) try { xvfbsession.stopSync() } catch { }
-            if (chrome) try { chrome.kill() } catch { }
-            if (pid) try { kill(pid, 'SIGKILL', () => { }) } catch { }
-        }
-    });
-
-    async function turnstileSolver() {
-        while (solveStatus) {
-            await checkTurnstile({ page }).catch(() => { });
-            await new Promise(r => setTimeout(r, 150));
-        }
-    }
-
-    turnstileSolver();
-
-    if (proxy.username && proxy.password) await page.authenticate({ username: proxy.username, password: proxy.password });
-
-    try {
-        const cdp = await page.createCDPSession();
-        await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true });
-    } catch { }
-
-    await page.evaluateOnNewDocument(() => {
-        Object.defineProperty(document, 'visibilityState', { get: () => 'visible' });
-        Object.defineProperty(document, 'hidden', { get: () => false });
-        document.addEventListener('visibilitychange', (e) => { e.stopImmediatePropagation(); }, true);
-        window.addEventListener('blur', (e) => { e.stopImmediatePropagation(); }, true);
-        window.addEventListener('focus', (e) => { e.stopImmediatePropagation(); }, true);
-        Object.defineProperty(document, 'hasFocus', { value: () => true });
-    }).catch(() => {});
-
-    if (plugins.length > 0) {
-        for (const plugin of plugins) {
-            plugin.onPageCreated(page);
-        }
-    }
-
-    const cursor = createCursor(page);
-    page.realCursor = cursor;
-    page.realClick = cursor.click;
-
-    return page;
-}
+/**
+ * Launch one shared Chromium (headed under Xvfb, as before) and connect over
+ * CDP. Changes from the original:
+ *
+ *  - No per-page `turnstileSolver` poll loop. Every page used to run a 150 ms
+ *    `while` loop scanning every `div` with `getBoundingClientRect` for the
+ *    page's whole lifetime (until it closed), even in IUAM mode and after the
+ *    token had already arrived. That burned CPU on every warm-pool page and,
+ *    in IUAM mode, clicked random boxes on the target site. The endpoints now
+ *    wait for the token themselves (see ends/turnstile.ts).
+ *  - The `disconnected` listener is registered once, here, instead of inside
+ *    `pageController` (which ran for the initial page *and* every `targetcreated`
+ *    page, adding a listener per page over the browser's lifetime).
+ *  - A failed launch tears down the Xvfb session and any chrome process it
+ *    started, instead of leaking them.
+ *  - `connect()` returns a handle with `close()` for clean shutdown.
+ */
 
 export interface PageWithCursor extends Page {
-    realClick: GhostCursor["click"];
+    realClick: GhostCursor['click'];
     realCursor: GhostCursor;
 }
 
@@ -125,82 +34,145 @@ export interface ProxyOptions {
 
 export interface Options {
     args?: string[];
-    headless?: boolean | "auto";
-    customConfig?: import("chrome-launcher").Options;
+    headless?: boolean | 'auto';
+    customConfig?: import('chrome-launcher').Options;
     proxy?: ProxyOptions;
-    turnstile?: boolean;
-    connectOption?: import("rebrowser-puppeteer-core").ConnectOptions;
+    connectOption?: import('rebrowser-puppeteer-core').ConnectOptions;
     disableXvfb?: boolean;
-    plugins?: import("puppeteer-extra").PuppeteerExtraPlugin[];
+    plugins?: import('puppeteer-extra').PuppeteerExtraPlugin[];
     ignoreAllFlags?: boolean;
 }
 
 export interface ConnectResult {
     browser: Browser;
     page: PageWithCursor;
+    /** Stop Xvfb and the browser this call started. Safe to call twice. */
+    close: () => Promise<void>;
 }
 
 const PERF_FLAGS = [
-    "--no-sandbox",
-    "--disable-dev-shm-usage",
-    "--disable-background-networking",
-    "--disable-background-timer-throttling",
-    "--disable-backgrounding-occluded-windows",
-    "--disable-renderer-backgrounding",
-    "--disable-ipc-flooding-protection",
-    "--disable-hang-monitor",
-    "--disable-prompt-on-repost",
-    "--disable-sync",
-    "--disable-translate",
-    "--disable-domain-reliability",
-    "--disable-client-side-phishing-detection",
-    "--metrics-recording-only",
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-extensions",
-    "--disable-default-apps",
-    "--disable-popup-blocking",
-    "--disable-gpu-sandbox",
-    "--disable-breakpad",
-    "--disable-features=IntensiveWakeUpThrottling,OptimizeBackgroundScheduling",
-    "--disable-frame-rate-limit",
+    '--no-sandbox',
+    '--disable-dev-shm-usage',
+    '--disable-background-networking',
+    '--disable-background-timer-throttling',
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
+    '--disable-ipc-flooding-protection',
+    '--disable-hang-monitor',
+    '--disable-prompt-on-repost',
+    '--disable-sync',
+    '--disable-translate',
+    '--disable-domain-reliability',
+    '--disable-client-side-phishing-detection',
+    '--metrics-recording-only',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-extensions',
+    '--disable-default-apps',
+    '--disable-popup-blocking',
+    '--disable-gpu-sandbox',
+    '--disable-breakpad',
+    '--disable-frame-rate-limit',
 ];
+
+/**
+ * Features that must stay disabled. Chrome keeps only the LAST
+ * `--disable-features` flag, so every list (ours + chrome-launcher's default +
+ * the AutomationControlled flag the original code appended) is merged into one
+ * value here rather than passed as separate flags.
+ */
+const DISABLE_FEATURES = [
+    'IntensiveWakeUpThrottling',
+    'OptimizeBackgroundScheduling',
+    'AutomationControlled',
+];
+
+/** Extract the feature names from a `--disable-features=a,b` flag, if any. */
+function featureList(flags: string[]): string[] {
+    const out: string[] = [];
+    for (const f of flags) {
+        if (f.startsWith('--disable-features=')) {
+            for (const name of f.slice('--disable-features='.length).split(',')) {
+                if (name.trim()) out.push(name.trim());
+            }
+        }
+    }
+    return out;
+}
+
+/** Drop every `--disable-features=…` flag from `flags`. */
+function withoutDisableFeatures(flags: string[]): string[] {
+    return flags.filter((f) => !f.startsWith('--disable-features='));
+}
+
+/** Attach the stealth bits to a page once, when it is created. */
+async function attachStealth(page: Page): Promise<void> {
+    try {
+        const cdp = await page.createCDPSession();
+        await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true });
+    } catch { }
+
+    await page.evaluateOnNewDocument(() => {
+        Object.defineProperty(document, 'visibilityState', { get: () => 'visible' });
+        Object.defineProperty(document, 'hidden', { get: () => false });
+        document.addEventListener('visibilitychange', (e) => { e.stopImmediatePropagation(); }, true);
+        window.addEventListener('blur', (e) => { e.stopImmediatePropagation(); }, true);
+        window.addEventListener('focus', (e) => { e.stopImmediatePropagation(); }, true);
+        Object.defineProperty(document, 'hasFocus', { value: () => true });
+    }).catch(() => { });
+}
+
+/** Attach the ghost cursor to a page. */
+export function attachCursor(page: Page): PageWithCursor {
+    const cursor = createCursor(page);
+    const p = page as PageWithCursor;
+    p.realCursor = cursor;
+    p.realClick = cursor.click;
+    return p;
+}
+
+/** Close a page, never throwing: a page may already be gone. */
+export async function closePage(page: Page | null | undefined): Promise<void> {
+    if (!page) return;
+    try {
+        await page.close();
+    } catch { }
+}
 
 export async function connect({
     args = [],
     headless = false,
     customConfig = {},
     proxy = {} as ProxyOptions,
-    turnstile = false,
     connectOption = {},
     disableXvfb = false,
     plugins = [],
     ignoreAllFlags = false,
 }: Options = {}): Promise<ConnectResult> {
-    const { launch, Launcher } = await import("chrome-launcher");
+    const { launch, Launcher } = await import('chrome-launcher');
 
-    let Xvfb: any;
-    if (process.platform === "linux" && disableXvfb === false) {
+    let Xvfb: any = null;
+    if (process.platform === 'linux' && disableXvfb === false) {
         try {
-            Xvfb = (await import("xvfb")).default;
+            Xvfb = (await import('xvfb')).default;
         } catch { }
     }
 
-    let puppeteer = (await import("rebrowser-puppeteer-core")).default;
+    let puppeteer: any = (await import('rebrowser-puppeteer-core')).default;
 
     let xvfbsession: any = null;
-    if (headless == "auto") headless = false;
+    if (headless === 'auto') headless = false;
 
-    if (process.platform === "linux" && disableXvfb === false) {
+    if (process.platform === 'linux' && disableXvfb === false && Xvfb) {
         try {
             xvfbsession = new Xvfb({
                 silent: true,
-                xvfb_args: ["-screen", "0", "1920x1080x24", "-ac"],
+                xvfb_args: ['-screen', '0', '1920x1080x24', '-ac'],
             });
             xvfbsession.startSync();
         } catch (err: any) {
             console.log(
-                "You are running on a Linux platform but do not have xvfb installed. The browser can be captured. Please install it with the following command\n\nsudo apt-get install xvfb\n\n" +
+                'You are running on a Linux platform but do not have xvfb installed. The browser can be captured. Please install it with the following command\n\nsudo apt-get install xvfb\n\n' +
                 err.message
             );
         }
@@ -211,82 +183,107 @@ export async function connect({
         chromeFlags = [
             ...args,
             ...(headless !== false ? [`--headless=${headless}`] : []),
-            ...(proxy && proxy.host && proxy.port
-                ? [`--proxy-server=${proxy.host}:${proxy.port}`]
-                : []),
+            ...(proxy && proxy.host && proxy.port ? [`--proxy-server=${proxy.host}:${proxy.port}`] : []),
         ];
     } else {
-
-        const flags = Launcher.defaultFlags();
-
-        const indexDisableFeatures = flags.findIndex((flag) => flag.startsWith('--disable-features'));
-        if (indexDisableFeatures !== -1) {
-            flags[indexDisableFeatures] = `${flags[indexDisableFeatures]},AutomationControlled`;
-        }
-
-        const indexComponentUpdateFlag = flags.findIndex((flag) => flag.startsWith('--disable-component-update'));
-        if (indexComponentUpdateFlag !== -1) {
-            flags.splice(indexComponentUpdateFlag, 1);
-        }
+        const flags: string[] = Launcher.defaultFlags();
+        // One `--disable-features` switch: chrome-launcher's defaults, our list,
+        // and the original AutomationControlled addition merged and deduped so
+        // Chrome does not drop all but the last one.
+        const merged = Array.from(new Set([...featureList(flags), ...DISABLE_FEATURES]));
+        const base = withoutDisableFeatures(flags).filter(
+            (f: string) => !f.startsWith('--disable-component-update'),
+        );
         chromeFlags = [
-            ...flags,
+            ...base,
             ...args,
             ...PERF_FLAGS,
+            `--disable-features=${merged.join(',')}`,
             ...(headless !== false ? [`--headless=${headless}`] : []),
-            ...(proxy && proxy.host && proxy.port
-                ? [`--proxy-server=${proxy.host}:${proxy.port}`]
-                : []),
+            ...(proxy && proxy.host && proxy.port ? [`--proxy-server=${proxy.host}:${proxy.port}`] : []),
         ];
     }
-    const chrome = await launch({
-        ignoreDefaultFlags: true,
-        chromeFlags,
-        ...customConfig,
-    });
 
-    if (plugins && plugins.length > 0) {
-        const { addExtra } = await import("puppeteer-extra");
+    let chrome: any = null;
+    try {
+        chrome = await launch({
+            ignoreDefaultFlags: true,
+            chromeFlags,
+            ...customConfig,
+        });
 
-        puppeteer = addExtra(puppeteer);
-
-        for (const item of plugins) {
-            puppeteer.use(item);
+        if (plugins && plugins.length > 0) {
+            const { addExtra } = await import('puppeteer-extra');
+            puppeteer = addExtra(puppeteer);
+            for (const item of plugins) {
+                puppeteer.use(item);
+            }
         }
+
+        const browser: Browser = await puppeteer.connect({
+            browserURL: `http://127.0.0.1:${chrome.port}`,
+            ...connectOption,
+        });
+
+        const [firstPage] = await browser.pages();
+        const page = firstPage ?? (await browser.newPage());
+        await attachStealth(page as Page);
+        const pageWithCursor = attachCursor(page as Page);
+
+        // One browser-level listener for this whole connection. `connect()` is
+        // called once per browser lifecycle; a disconnected event tears the
+        // Xvfb and the Chrome process this connection started down.
+        let tornDown = false;
+        const teardown = () => {
+            if (tornDown) return;
+            tornDown = true;
+            if (xvfbsession) {
+                try { xvfbsession.stopSync(); } catch { }
+            }
+            if (chrome) {
+                try { chrome.kill(); } catch { }
+            }
+            if (chrome && chrome.pid) {
+                try { kill(chrome.pid, 'SIGKILL', () => { }); } catch { }
+            }
+        };
+        browser.on('disconnected', () => {
+            teardown();
+        });
+
+        // Pages the site opens itself (popups, target=_blank) get the cursor
+        // attached as well; nothing is polled on them.
+        browser.on('targetcreated', async (target: any) => {
+            try {
+                if (target.type() === 'page') {
+                    const newPage = await target.page();
+                    if (newPage) {
+                        await attachStealth(newPage);
+                        attachCursor(newPage);
+                    }
+                }
+            } catch { }
+        });
+
+        const close = async () => {
+            try {
+                if (browser.isConnected()) await browser.close();
+            } catch { }
+            teardown();
+        };
+
+        return { browser, page: pageWithCursor, close };
+    } catch (err) {
+        // Never leave a launched browser or Xvfb behind a failed connect.
+        if (xvfbsession) {
+            try { xvfbsession.stopSync(); } catch { }
+        }
+        if (chrome) {
+            try { chrome.kill(); } catch { }
+            if (chrome.pid) {
+                try { kill(chrome.pid, 'SIGKILL', () => { }); } catch { }
+            }
+        }
+        throw err;
     }
-
-    const browser = await puppeteer.connect({
-        browserURL: `http://127.0.0.1:${chrome.port}`,
-        ...connectOption,
-    });
-
-    let [page] = await browser.pages();
-
-    let pageControllerConfig = {
-        browser,
-        page,
-        proxy,
-        turnstile,
-        xvfbsession,
-        pid: chrome.pid,
-        plugins: plugins || [],
-    };
-
-    page = await pageController({
-        ...pageControllerConfig,
-        killProcess: true,
-        chrome,
-    });
-
-    browser.on("targetcreated", async (target: any) => {
-        if (target.type() === "page") {
-            let newPage = await target.page();
-            pageControllerConfig.page = newPage;
-            newPage = await pageController(pageControllerConfig);
-        }
-    });
-
-    return {
-        browser,
-        page,
-    };
 }
