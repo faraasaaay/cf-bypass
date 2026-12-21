@@ -1,5 +1,6 @@
 import express, { Request, Response } from 'express';
 import turnstile from './lib/ends/turnstile';
+import turnstilePage from './lib/ends/turnstile-page';
 import iuam from './lib/ends/iuam';
 import { connect, closePage, type ConnectResult } from './lib/browser/br';
 import { loadConfig, rssMb, type Config } from './lib/config';
@@ -233,6 +234,7 @@ app.post('/solve', async (req: Request, res: Response): Promise<any> => {
     const sitekey = body.sitekey || body.siteKey;
     const action = body.action;
     const cdata = body.cdata;
+    const solveMode = body.mode;
 
     if (!url) {
         return res.status(400).json({
@@ -247,7 +249,22 @@ app.post('/solve', async (req: Request, res: Response): Promise<any> => {
 
     let page: any = null;
     try {
-        if (sitekey) {
+        if (solveMode === 'turnstile-page') {
+            // Challenge-page Turnstile: load the real page and read the token
+            // the page's own widget produces (+ cf_clearance if it clears).
+            page = await getPage();
+            const result = await turnstilePage({ domain: url } as any, page, { deadline: admitted.deadline });
+            successSolves++;
+            return res.json({
+                token: result.token,
+                clearance: result.cf_clearance,
+                clearance_cookie_name: result.cf_clearance ? 'cf_clearance' : null,
+                cookies: result.cookies,
+                user_agent: result.user_agent,
+                solve_time_ms: Date.now() - startTime,
+                error: null,
+            });
+        } else if (sitekey) {
             page = await getPage();
             const token = await turnstile(
                 { domain: url, siteKey: sitekey, action, cdata } as any,
@@ -329,13 +346,16 @@ app.post('/cloudflare', async (req: Request, res: Response): Promise<any> => {
     const data = normalizePayload(req.body);
 
     if (!data || typeof data.mode !== 'string') {
-        return res.status(400).json({ code: 400, message: 'Bad Request: missing or invalid "mode" (use "turnstile" or "iuam")' });
+        return res.status(400).json({ code: 400, message: 'Bad Request: missing or invalid "mode" (use "turnstile", "turnstile-page" or "iuam")' });
     }
     if (!data.domain) {
         return res.status(400).json({ code: 400, message: 'Bad Request: missing "url" or "domain"' });
     }
     if (data.mode === 'turnstile' && !data.siteKey) {
         return res.status(400).json({ code: 400, message: 'Bad Request: missing "sitekey" for turnstile mode' });
+    }
+    if (!['turnstile', 'turnstile-page', 'iuam'].includes(data.mode)) {
+        return res.status(400).json({ code: 400, message: `Invalid mode "${data.mode}". Use "turnstile", "turnstile-page" or "iuam".` });
     }
 
     const admitted = await admit(req, startTime);
@@ -379,6 +399,21 @@ app.post('/cloudflare', async (req: Request, res: Response): Promise<any> => {
                 ).then((token) => ({ code: 200, token, url: 'https://cantarellasolver.me' }))
                  .catch((err) => ({ code: 500, message: err.message, url: 'https://cantarellasolver.me' }));
                 break;
+            case 'turnstile-page':
+                result = await turnstilePage(
+                    { ...data, proxy: normalizeProxy(data.proxy) } as any,
+                    page,
+                    { deadline: admitted.deadline },
+                ).then((r) => ({
+                    code: 200,
+                    token: r.token,
+                    cf_clearance: r.cf_clearance,
+                    user_agent: r.user_agent,
+                    cookies: r.cookies,
+                    elapsed: r.elapsed,
+                    url: 'https://cantarellasolver.me',
+                })).catch((err) => ({ code: 500, message: err.message, url: 'https://cantarellasolver.me' }));
+                break;
             case 'iuam':
                 result = await iuam({ ...data, proxy: normalizeProxy(data.proxy) } as any, page, {
                     deadline: admitted.deadline,
@@ -395,7 +430,7 @@ app.post('/cloudflare', async (req: Request, res: Response): Promise<any> => {
                 }).catch((err) => ({ code: 500, message: err.message, url: 'https://cantarellasolver.me' }));
                 break;
             default:
-                result = { code: 400, message: `Invalid mode "${data.mode}". Use "turnstile" or "iuam".`, url: 'https://cantarellasolver.me' };
+                result = { code: 400, message: `Invalid mode "${data.mode}". Use "turnstile", "turnstile-page" or "iuam".`, url: 'https://cantarellasolver.me' };
         }
         if (result.code === 200) successSolves++;
         else failedSolves++;

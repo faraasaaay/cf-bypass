@@ -100,7 +100,52 @@ Solve the Cloudflare Turnstile checkbox challenge and get the token.
 }
 ```
 
-### Mode 2: IUAM (Under Attack Mode)
+### Mode 2: Turnstile Page (challenge page with a Turnstile widget)
+
+For pages that *are* a Cloudflare challenge page rendering the Turnstile widget
+in Cloudflare's own challenge context (e.g. `https://host/challenge`). The
+synthetic page used by `turnstile` mode is rejected there with error 600010
+(the sitekey is bound to the challenge context), so this mode loads the **real
+page** and reads the token the page's own widget produces — from the hidden
+`cf-turnstile-response` input or the page's `turnstile-token` message. When the
+page also clears a `cf_clearance` cookie it is returned alongside.
+
+This mode requires a **headed** browser (the default under Xvfb): Turnstile on
+these pages fails with 600010 in headless Chrome.
+
+**Request:**
+```json
+{
+    "mode": "turnstile-page",
+    "url": "https://example.com/challenge",
+    "proxy": {
+        "username": "user",
+        "password": "pass"
+    }
+}
+```
+
+**Response:**
+```json
+{
+    "code": 200,
+    "token": "1.X_TOKEN_HERE...",
+    "cf_clearance": "content-of-cf-clearance-cookie...",
+    "user_agent": "Mozilla/5.0 ...",
+    "cookies": [],
+    "elapsed": "4.20s"
+}
+```
+
+On `POST /solve` the same mode is selected with `"mode": "turnstile-page"` and a
+`url`; the response has the usual `/solve` shape with `token` and `clearance`.
+
+> **Which mode for which page?** A site with an embedded widget (a form/login
+> page): `turnstile` with the sitekey. A URL that is itself Cloudflare's
+> challenge page: `turnstile-page` (token + clearance), or `iuam` if you only
+> need `cf_clearance`.
+
+### Mode 3: IUAM (Under Attack Mode)
 
 Bypass the "Checking your browser..." page and get the `cf_clearance` cookie.
 
