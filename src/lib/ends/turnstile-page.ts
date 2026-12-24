@@ -65,6 +65,7 @@ async function turnstilePage(data: TurnstilePageData, page: any, opts: SolveOpti
 
     let onRequest: ((request: any) => Promise<void>) | null = null;
     let onResponse: ((response: any) => void) | null = null;
+    let initScriptId: string | null = null;
 
     let clearance: string | null = null;
     let userAgent = '';
@@ -76,7 +77,11 @@ async function turnstilePage(data: TurnstilePageData, page: any, opts: SolveOpti
         // setInterval reading the widget's input distracted the widget and
         // the token never arrived (observed on this target); polling from
         // outside at a slow pace does not.
-        await page.evaluateOnNewDocument(() => {
+        //
+        // The returned script id is removed in `finally`: a pooled page must
+        // not accumulate one init script per past solve (each new navigation
+        // would run all of them again).
+        initScriptId = await page.evaluateOnNewDocument(() => {
             const w = window as any;
             w.__ptTokMsg = '';
             window.addEventListener('message', (e: any) => {
@@ -128,11 +133,17 @@ async function turnstilePage(data: TurnstilePageData, page: any, opts: SolveOpti
         page.on('request', onRequest);
         await page.goto(data.domain, { waitUntil: 'domcontentloaded', timeout });
 
-        // Leave the page alone and read its captured token at a slow, fixed
-        // pace (a single evaluate every ~2 s). Observed on this target: tight
-        // polling or in-page DOM polling kept the widget from completing; this
-        // slow read did not, and the token arrives in ~2-4 s (headed browser).
-        const deadline = startTime + timeout;
+        // Wait for the widget's token. Two capture points: the page's own
+        // `turnstile-token` message (stored by the init hook) and the hidden
+        // `cf-turnstile-response` input the widget fills.
+        //
+        // Read at a 2 s cadence from Node rather than an in-page interval:
+        // tight polling (or an in-page DOM poll) kept the widget from
+        // completing on this target, and a 2 s external read does not (token
+        // arrives in ~2-4 s headed). Each read is a single evaluate, so a
+        // solve that never completes costs one round-trip every 2 s instead of
+        // a tight loop.
+        const deadline = Date.now() + timeout;
         let token = '';
         while (Date.now() < deadline) {
             await new Promise((r) => setTimeout(r, Math.min(2000, Math.max(0, deadline - Date.now()))));
@@ -164,6 +175,9 @@ async function turnstilePage(data: TurnstilePageData, page: any, opts: SolveOpti
     } finally {
         if (onRequest) page.off('request', onRequest);
         if (onResponse) page.off('response', onResponse);
+        if (initScriptId) {
+            await page.removeScriptToEvaluateOnNewDocument?.(initScriptId).catch(() => { });
+        }
     }
 }
 

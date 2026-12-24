@@ -26,6 +26,18 @@ export interface Config {
     headless: boolean;
     /** Set to 1 to skip Xvfb (e.g. tests on a machine with a display or in CI). */
     disableXvfb: boolean;
+    /** Durable Time-to-Live for a proxy session id in minutes (sent as sessttl). */
+    proxySessionTtlMin: number;
+    /** Reuse the same session id for one host (clearance cache) instead of a new one per solve. */
+    proxySticky: boolean;
+    /** Maximum solves per request that use a proxy before rotating to a fresh session. */
+    proxyRotateAfter: number;
+    /** Cooldown (minutes) before a failed session id is reused for a host. */
+    proxyCooldownMin: number;
+    /** Close a pooled proxy browser context after this long idle (ms). */
+    proxyContextIdleMs: number;
+    /** Reuse the browser context for a sticky session across solves. */
+    proxyReuseContext: boolean;
 }
 
 function intEnv(env: NodeJS.ProcessEnv, names: string[], fallback: number): number {
@@ -57,6 +69,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         userDataDirBase: env.CHROME_DATA_DIR || null,
         headless: boolEnv(env, 'HEADLESS', false),
         disableXvfb: boolEnv(env, 'DISABLE_XVFB', false),
+        proxySessionTtlMin: Math.max(1, Math.min(120, intEnv(env, ['PROXY_SESSION_TTL_MIN'], 15))),
+        proxySticky: boolEnv(env, 'PROXY_STICKY', true),
+        proxyRotateAfter: Math.max(1, Math.min(10, intEnv(env, ['PROXY_ROTATE_AFTER'], 2))),
+        proxyCooldownMin: Math.max(1, intEnv(env, ['PROXY_COOLDOWN_MIN'], 15)),
+        proxyContextIdleMs: Math.max(0, intEnv(env, ['PROXY_CONTEXT_IDLE_MS'], 120000)),
+        proxyReuseContext: boolEnv(env, 'PROXY_REUSE_CONTEXT', true),
     };
 }
 

@@ -2,8 +2,19 @@
 // Run: bun test
 import { describe, expect, test } from 'bun:test';
 import { SolveLimiter } from '../lib/limiter';
-import { TtlCache, iuamCacheKey } from '../lib/cache';
+import { TtlCache, iuamCacheKey, hostOf } from '../lib/cache';
 import { loadConfig } from '../lib/config';
+import {
+    parseProxy,
+    splitUsername,
+    joinUsername,
+    buildProxySession,
+    proxyCacheKey,
+    hostSessionId,
+    newSessionId,
+    hasAuth,
+    ProxyError,
+} from '../lib/proxy';
 
 describe('SolveLimiter', () => {
     test('admits up to max, then queues; release hands the permit on', async () => {
@@ -144,5 +155,156 @@ describe('loadConfig', () => {
         expect(d.maxQueue).toBe(0);
         expect(d.headless).toBe(true);
         expect(d.disableXvfb).toBe(true);
+    });
+
+    test('proxy defaults and overrides', () => {
+        const c = loadConfig({} as any);
+        expect(c.proxySessionTtlMin).toBe(15);
+        expect(c.proxySticky).toBe(true);
+        expect(c.proxyRotateAfter).toBe(2);
+        expect(c.proxyCooldownMin).toBe(15);
+
+        const d = loadConfig({
+            PROXY_SESSION_TTL_MIN: '5',
+            PROXY_STICKY: '0',
+            PROXY_ROTATE_AFTER: '3',
+            PROXY_COOLDOWN_MIN: '2',
+        } as any);
+        expect(d.proxySessionTtlMin).toBe(5);
+        expect(d.proxySticky).toBe(false);
+        expect(d.proxyRotateAfter).toBe(3);
+        expect(d.proxyCooldownMin).toBe(2);
+    });
+});
+
+describe('parseProxy', () => {
+    test('accepts a flat object and fills defaults', () => {
+        const p = parseProxy({ host: 'gw.dataimpulse.com', port: 823, username: 'login__cr.us', password: 'pw' });
+        expect(p).toBeDefined();
+        expect(p!.host).toBe('gw.dataimpulse.com');
+        expect(p!.port).toBe(823);
+        expect(p!.scheme).toBe('http');
+        expect(hasAuth(p!)).toBe(true);
+    });
+
+    test('accepts a URL in host and splits credentials', () => {
+        const p = parseProxy({ host: 'http://user:secret@gw.dataimpulse.com:823' });
+        expect(p!.host).toBe('gw.dataimpulse.com');
+        expect(p!.port).toBe(823);
+        expect(p!.username).toBe('user');
+        expect(p!.password).toBe('secret');
+    });
+
+    test('accepts an object with trailing slash / extra fields', () => {
+        const p = parseProxy({ host: 'gw.dataimpulse.com', port: '823', username: 'u', password: 'p', protocol: 'http', extra: 1 } as any);
+        expect(p!.port).toBe(823);
+        expect(p!.host).toBe('gw.dataimpulse.com');
+    });
+
+    test('rejects missing/invalid host or port', () => {
+        expect(() => parseProxy({})).toThrow(ProxyError);
+        expect(() => parseProxy({ host: 'x', port: 0 })).toThrow(ProxyError);
+        expect(() => parseProxy({ host: 'x', port: 70000 })).toThrow(ProxyError);
+        expect(() => parseProxy({ host: 'x', port: 823, scheme: 'socks5' })).toThrow(/SOCKS/);
+        expect(() => parseProxy({ host: 'bad host!', port: 823 })).toThrow(ProxyError);
+    });
+
+    test('reads DataImpulse country/anonymous/session/ttl fields', () => {
+        const p = parseProxy({ host: 'gw.dataimpulse.com', port: 823, username: 'u', password: 'p', country: 'us', anonymous: true, session: 'abc', sessionTtlMin: 30 });
+        expect(p!.country).toBe('us');
+        expect(p!.anonymous).toBe(true);
+        expect(p!.session).toBe('abc');
+        expect(p!.sessionTtlMin).toBe(30);
+    });
+});
+
+describe('DataImpulse username building', () => {
+    test('splits a bare login and one with parameters', () => {
+        expect(splitUsername('login')).toEqual({ base: 'login', params: [] });
+        const { base, params } = splitUsername('login__cr.us;sessid.abc;sessttl.15');
+        expect(base).toBe('login');
+        expect(params).toEqual([['cr', 'us'], ['sessid', 'abc'], ['sessttl', '15']]);
+    });
+
+    test('joins back round-trip', () => {
+        const s = 'login__cr.us;sessid.abc';
+        const { base, params } = splitUsername(s);
+        expect(joinUsername(base, params)).toBe(s);
+        expect(joinUsername('login', [])).toBe('login');
+    });
+
+    test('adds sessid + sessttl to a bare login', () => {
+        const p = parseProxy({ host: 'gw.dataimpulse.com', port: 823, username: 'login', password: 'pw' })!;
+        const s = buildProxySession(p, { host: 'example.com', sticky: true, ttlMin: 15 });
+        expect(s.server).toBe('http://gw.dataimpulse.com:823');
+        expect(s.session).toBeDefined();
+        expect(s.username).toMatch(/^login__sessid\.[a-z0-9]+;sessttl\.15$/);
+        expect(s.password).toBe('pw');
+    });
+
+    test('keeps the caller parameters and adds sessid/sessttl', () => {
+        const p = parseProxy({ host: 'gw.dataimpulse.com', port: 823, username: 'login__cr.us', password: 'pw' })!;
+        const s = buildProxySession(p, { host: 'example.com', sticky: true, ttlMin: 10 });
+        expect(s.username).toMatch(/^login__cr\.us;sessid\.[a-z0-9]+;sessttl\.10$/);
+    });
+
+    test('explicit session is kept verbatim; rotate changes a reused one', () => {
+        const p = parseProxy({ host: 'gw.dataimpulse.com', port: 823, username: 'login', password: 'pw', session: 'pinned' })!;
+        const s = buildProxySession(p, { host: 'example.com', sticky: true, ttlMin: 15 });
+        expect(s.session).toBe('pinned');
+        expect(s.username).toMatch(/sessid\.pinned/);
+
+        // A sessid already embedded in the username is kept when not rotating...
+        const embedded = parseProxy({ host: 'gw.dataimpulse.com', port: 823, username: 'login__sessid.mine', password: 'pw' })!;
+        expect(buildProxySession(embedded, { host: 'example.com', sticky: true, ttlMin: 15 }).session).toBe('mine');
+        // ...and replaced when rotating.
+        const rotated = buildProxySession({ ...embedded, rotate: true }, { host: 'example.com', sticky: true, ttlMin: 15, rotate: true });
+        expect(rotated.session).not.toBe('mine');
+    });
+
+    test('no sticky: no sessid is added', () => {
+        const p = parseProxy({ host: 'gw.dataimpulse.com', port: 823, username: 'login', password: 'pw' })!;
+        const s = buildProxySession(p, { host: 'example.com', sticky: false });
+        expect(s.session).toBeUndefined();
+        expect(s.username).toBe('login');
+    });
+
+    test('country/anonymous are appended as cr/anon', () => {
+        const p = parseProxy({ host: 'gw.dataimpulse.com', port: 823, username: 'login', password: 'pw', country: 'de', anonymous: true })!;
+        const s = buildProxySession(p, { sticky: true, ttlMin: 15 });
+        expect(s.username).toMatch(/cr\.de/);
+        expect(s.username).toMatch(/anon\.1/);
+    });
+
+    test('hostSessionId is deterministic per host+login and differs by host', () => {
+        const a = hostSessionId('example.com', 'login', 15);
+        const b = hostSessionId('example.com', 'login', 15);
+        const c = hostSessionId('other.com', 'login', 15);
+        expect(a).toBe(b);
+        expect(a).not.toBe(c);
+        expect(newSessionId()).not.toBe(newSessionId());
+    });
+});
+
+describe('proxyCacheKey', () => {
+    test('separates hosts, proxies and sessions; includes the session id', () => {
+        const p = parseProxy({ host: 'gw.dataimpulse.com', port: 823, username: 'login', password: 'pw' })!;
+        const k1 = proxyCacheKey('example.com', p, 'sid1');
+        const k2 = proxyCacheKey('example.com', p, 'sid2');
+        expect(k1).not.toBe(k2);
+        expect(k1).toContain('sid:sid1');
+        expect(proxyCacheKey('other.com', p, 'sid1')).not.toContain('example.com');
+        // No session, user hash path
+        const k3 = proxyCacheKey('example.com', p, undefined);
+        const k4 = proxyCacheKey('example.com', { ...p, username: 'other' }, undefined);
+        expect(k3).not.toBe(k4);
+    });
+});
+
+describe('hostOf', () => {
+    test('normalises urls and bare hosts', () => {
+        expect(hostOf('https://Example.com/x')).toBe('example.com');
+        expect(hostOf('example.com')).toBe('example.com');
+        expect(hostOf('https://example.com')).toBe('example.com');
     });
 });

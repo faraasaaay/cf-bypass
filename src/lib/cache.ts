@@ -102,3 +102,12 @@ export function iuamCacheKey(domain: string, proxy: unknown): string | null {
     }
     return `${host}|${proxyId}`;
 }
+
+/** Hostname normalised the same way as `iuamCacheKey`. */
+export function hostOf(domain: string): string | null {
+    try {
+        return new URL(/^https?:/i.test(domain) ? domain : `https://${domain}`).hostname.toLowerCase();
+    } catch {
+        return null;
+    }
+}

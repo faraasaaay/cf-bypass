@@ -65,10 +65,76 @@ The server starts on `http://localhost:8742`.
 | `DISABLE_XVFB` | `0` | `1` skips Xvfb (use when a display exists or with `HEADLESS=1`) |
 | `CHROME_DATA_DIR` | — | Directory for Chrome profile/user data |
 | `CHROME_PATH` | auto | Path to the Chrome/Chromium binary (chrome-launcher) |
+| `DISABLE_EXTRA_FLAGS` | `0` | `1` drops the extra CPU flags (`--disable-gpu --disable-software-rasterizer` and the Google background-service features). Use if a challenge stops clearing and you want the original flag set |
+| `PROXY_STICKY` | `1` | Reuse one sticky exit (DataImpulse `sessid`) per host+proxy instead of a fresh exit per solve |
+| `PROXY_SESSION_TTL_MIN` | `15` | Sticky session TTL sent as `sessttl` (minutes; DataImpulse allows 1–120) |
+| `PROXY_ROTATE_AFTER` | `2` | Rotate to a fresh `sessid` (new exit IP) after this many solves on one slot |
+| `PROXY_COOLDOWN_MIN` | `15` | After a failed solve, retire that session id for this many minutes |
+| `PROXY_REUSE_CONTEXT` | `1` | Reuse the browser context (and its connections/cookies) for a sticky session across solves — saves per-solve 407 round-trips and Google background CONNECTs |
+| `PROXY_CONTEXT_IDLE_MS` | `120000` | Close an idle pooled proxy context after this many ms |
+
+> **Proxy rotation vs sticky (important).** A Cloudflare challenge/page solve
+> opens many connections over a few seconds, and `cf_clearance` is tied to the
+> exit IP + browser. A rotating gateway (DataImpulse port **823**) gives a new
+> exit **per connection** unless the username carries a session id, so the
+> solver appends `sessid.<id>;sessttl.<minutes>` to the proxy username itself
+> (the caller's own `__cr.us` etc. are preserved; an explicit
+> `"session": "..."` or a `sessid` already in the username is used verbatim).
+> Default policy: one sticky session per host+proxy, reused for
+> `PROXY_ROTATE_AFTER` solves or until it fails, then rotated; one-page
+> context per (proxy, session) is reused so the exit IP stays the same. If you
+> have the provider's port-based sticky product (DataImpulse ports
+> 10000–20000), pass that port; no `sessid` is needed then (the solver still
+> pins one session id so the clearance cache matches).
 
 ---
 
 ## 🛠 API Documentation
+
+### Proxy object (all modes)
+
+`proxy` is optional; without it the solve leaves from the server's own IP
+(cloud/datacenter IPs are challenged hard — use a residential/mobile proxy for
+strict targets). Accepted shape:
+
+```json
+"proxy": {
+    "host": "gw.dataimpulse.com",
+    "port": 823,
+    "username": "LOGIN",
+    "password": "PASSWORD",
+    "country": "us",            // optional: DataImpulse cr.<value>, e.g. "us" or "de,au"
+    "anonymous": true,          // optional: DataImpulse anon.1
+    "sessionTtlMin": 15,        // optional: sticky TTL minutes (sessttl)
+    "rotate": false             // optional: force a fresh exit for this solve
+}
+```
+
+Or a URL string: `"proxy": { "host": "http://LOGIN:PASSWORD@gw.dataimpulse.com:823" }`.
+`host`/`port` are required; HTTP(S) only (Chrome cannot authenticate SOCKS).
+
+What the server does with it (DataImpulse rotating residential, HTTP port 823):
+
+- routes the solve through a **per-request browser context** with that proxy and
+  authenticates it (`page.authenticate`), so every request the page makes —
+  including the Turnstile widget's `challenges.cloudflare.com` fetches — leaves
+  from the same sticky exit;
+- appends `sessid.<id>;sessttl.<min>` to the username (keeping your own
+  `__cr.us` etc.). A challenge page needs **one exit for the whole solve and
+  for as long as you use the clearance**; without a session id, port 823 gives
+  a new exit per connection and the solve fails;
+- reuses one sticky session per host+proxy for `PROXY_ROTATE_AFTER` solves (2),
+  then rotates to a fresh exit (a failed solve also retires its session for
+  `PROXY_COOLDOWN_MIN` minutes); pass `"session": "abc"` or put `sessid.abc`
+  in your username to pin one yourself, or `"rotate": true` for a one-off;
+- reuses the browser context (and its keep-alive connections/cookies) for a
+  sticky session, so repeats skip the 407 round-trip and Chrome's per-context
+  background `CONNECT`s;
+- caches an IUAM clearance under the **session identity** (proxy host:port +
+  session id), never under the gateway address alone — a different exit never
+  gets another exit's cookie. Tokens (Turnstile) are never cached.
+- response includes a safe echo: `"proxy": { "host", "port", "session" }`
+  (never credentials).
 
 ### `POST /cloudflare`
 
@@ -85,8 +151,10 @@ Solve the Cloudflare Turnstile checkbox challenge and get the token.
     "url": "https://example.com",
     "sitekey": "0x4AAAAAA...",
     "proxy": {
-        "username": "user",
-        "password": "pass"
+        "host": "gw.dataimpulse.com",
+        "port": 823,
+        "username": "LOGIN",
+        "password": "PASSWORD"
     }
 }
 ```
@@ -119,8 +187,10 @@ these pages fails with 600010 in headless Chrome.
     "mode": "turnstile-page",
     "url": "https://example.com/challenge",
     "proxy": {
-        "username": "user",
-        "password": "pass"
+        "host": "gw.dataimpulse.com",
+        "port": 823,
+        "username": "LOGIN",
+        "password": "PASSWORD"
     }
 }
 ```
@@ -156,8 +226,10 @@ Bypass the "Checking your browser..." page and get the `cf_clearance` cookie.
     "url": "https://example.com",
     "ttl": 60000,
     "proxy": {
-        "username": "user",
-        "password": "pass"
+        "host": "gw.dataimpulse.com",
+        "port": 823,
+        "username": "LOGIN",
+        "password": "PASSWORD"
     }
 }
 ```
@@ -217,6 +289,25 @@ curl -X POST http://localhost:8742/cloudflare \
   -H "Content-Type: application/json" \
   -d '{"mode":"turnstile","url":"https://turnstile-test.vercel.app/","sitekey":"0x4AAAAAAAA1WzHSsbGWTH88"}'
 ```
+
+### Proxy end-to-end test (local, real Chrome + mock authenticated proxy)
+
+```bash
+# Windows PowerShell, headed, no Xvfb:
+$env:CHROME_PATH='C:\Program Files\Google\Chrome\Application\chrome.exe'
+$env:HEADLESS='0'; $env:DISABLE_XVFB='1'; $env:PAGE_POOL_SIZE='0'
+bun run src/tests/proxy-live.ts
+```
+
+It starts `src/tests/mock-proxy.ts` (Basic-auth proxy accepting
+`login`/`login__…` usernames) and the solver, then checks: no-proxy solve,
+proxied solve (proxy sees `CONNECT … auth=ok`), wrong password fails, sticky
+session reused, `rotate` gives a new session. To also exercise the real
+challenge page through your DataImpulse plan, set `PROXY_HOST`,
+`PROXY_PORT`, `PROXY_USER`, `PROXY_PASS` (and optionally `PROXY_COUNTRY`).
+
+`/stats` includes `proxied`, `rotations`, `sticky_slots`, `proxy_contexts`
+and `cache_entries` so you can watch proxy usage.
 
 ---
 

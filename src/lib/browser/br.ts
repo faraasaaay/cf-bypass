@@ -87,6 +87,33 @@ const DISABLE_FEATURES = [
     'AutomationControlled',
 ];
 
+/**
+ * Extra CPU flags for the headed-under-Xvfb browser (no GPU is present in the
+ * container, so the GPU process otherwise software-composites on the CPU).
+ * Regex matches the `--disable-features=` escape hatch: set
+ * DISABLE_EXTRA_FLAGS=1 to get the original flag set back when debugging a
+ * challenge that stops clearing.
+ */
+const EXTRA_CPU_FLAGS = [
+    '--disable-gpu',
+    '--disable-software-rasterizer',
+];
+
+// Headed Chrome still sends a few background requests to Google services even
+// with --disable-background-networking; with a per-context proxy those go
+// through the (paid) proxy. These are the ones a feature switch can stop
+// (Playwright does the same). See microsoft/playwright#42910.
+const EXTRA_DISABLE_FEATURES = [
+    'AimEnabled',
+    'NetworkTimeServiceQuerying',
+    'OptimizationHints',
+];
+
+/** True when the extra CPU/network flags were turned off for debugging. */
+function extraFlagsDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+    return env.DISABLE_EXTRA_FLAGS === '1' || env.DISABLE_EXTRA_FLAGS === 'true';
+}
+
 /** Extract the feature names from a `--disable-features=a,b` flag, if any. */
 function featureList(flags: string[]): string[] {
     const out: string[] = [];
@@ -167,7 +194,10 @@ export async function connect({
         try {
             xvfbsession = new Xvfb({
                 silent: true,
-                xvfb_args: ['-screen', '0', '1920x1080x24', '-ac'],
+                // A smaller framebuffer is enough for a headed challenge page
+                // and costs less memory/CPU in Xvfb (the old 1920x1080x24 was
+                // ~8 MB and more work for every frame).
+                xvfb_args: ['-screen', '0', '1280x720x24', '-ac'],
             });
             xvfbsession.startSync();
         } catch (err: any) {
@@ -190,7 +220,9 @@ export async function connect({
         // One `--disable-features` switch: chrome-launcher's defaults, our list,
         // and the original AutomationControlled addition merged and deduped so
         // Chrome does not drop all but the last one.
-        const merged = Array.from(new Set([...featureList(flags), ...DISABLE_FEATURES]));
+        const off = extraFlagsDisabled();
+        const extraFeatures = off ? [] : EXTRA_DISABLE_FEATURES;
+        const merged = Array.from(new Set([...featureList(flags), ...DISABLE_FEATURES, ...extraFeatures]));
         const base = withoutDisableFeatures(flags).filter(
             (f: string) => !f.startsWith('--disable-component-update'),
         );
@@ -198,6 +230,7 @@ export async function connect({
             ...base,
             ...args,
             ...PERF_FLAGS,
+            ...(off ? [] : EXTRA_CPU_FLAGS),
             `--disable-features=${merged.join(',')}`,
             ...(headless !== false ? [`--headless=${headless}`] : []),
             ...(proxy && proxy.host && proxy.port ? [`--proxy-server=${proxy.host}:${proxy.port}`] : []),
