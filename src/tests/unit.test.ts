@@ -4,6 +4,7 @@ import { describe, expect, test } from 'bun:test';
 import { SolveLimiter } from '../lib/limiter';
 import { TtlCache, iuamCacheKey, hostOf } from '../lib/cache';
 import { loadConfig } from '../lib/config';
+import { attachByteCounter } from '../lib/metrics';
 import {
     parseProxy,
     splitUsername,
@@ -159,9 +160,9 @@ describe('loadConfig', () => {
 
     test('proxy defaults and overrides', () => {
         const c = loadConfig({} as any);
-        expect(c.proxySessionTtlMin).toBe(15);
+        expect(c.proxySessionTtlMin).toBe(30);
         expect(c.proxySticky).toBe(true);
-        expect(c.proxyRotateAfter).toBe(2);
+        expect(c.proxyRotateAfter).toBe(6);
         expect(c.proxyCooldownMin).toBe(15);
 
         const d = loadConfig({
@@ -306,5 +307,42 @@ describe('hostOf', () => {
         expect(hostOf('https://Example.com/x')).toBe('example.com');
         expect(hostOf('example.com')).toBe('example.com');
         expect(hostOf('https://example.com')).toBe('example.com');
+    });
+});
+
+describe('attachByteCounter', () => {
+    test('sums encodedDataLength per host and attributes requests', () => {
+        const handlers: Record<string, Array<(ev: any) => void>> = {};
+        const client = {
+            on: (ev: string, fn: (e: any) => void) => { (handlers[ev] ||= []).push(fn); },
+            off: (ev: string, fn: (e: any) => void) => { handlers[ev] = (handlers[ev] || []).filter((f) => f !== fn); },
+        };
+        const page = { _client: () => client };
+        const counter = attachByteCounter(page);
+
+        const emit = (ev: string, data: any) => (handlers[ev] || []).forEach((f) => f(data));
+        emit('Network.requestWillBeSent', { requestId: 'r1', request: { url: 'https://challenges.cloudflare.com/turnstile/v0/api.js' } });
+        emit('Network.requestWillBeSent', { requestId: 'r2', request: { url: 'https://example.com/challenge' } });
+        emit('Network.requestWillBeSent', { requestId: 'r3', request: { url: 'https://challenges.cloudflare.com/cdn-cgi/challenge-platform/x' } });
+        emit('Network.loadingFinished', { requestId: 'r1', encodedDataLength: 1000 });
+        emit('Network.loadingFinished', { requestId: 'r2', encodedDataLength: 250 });
+        emit('Network.loadingFinished', { requestId: 'r3', encodedDataLength: 500 });
+        emit('Network.loadingFinished', { requestId: 'unknown', encodedDataLength: 7 }); // no requestWillBeSent -> unknown
+
+        const s = counter.snapshot();
+        expect(s.total).toBe(1757);
+        expect(s.byHost['challenges.cloudflare.com']).toEqual({ bytes: 1500, requests: 2 });
+        expect(s.byHost['example.com']).toEqual({ bytes: 250, requests: 1 });
+        expect(s.byHost['unknown']).toEqual({ bytes: 7, requests: 1 });
+
+        counter.stop();
+        emit('Network.loadingFinished', { requestId: 'r1', encodedDataLength: 9999 });
+        expect(counter.snapshot().total).toBe(1757);
+    });
+
+    test('no CDP client -> empty counts, no throw', () => {
+        const counter = attachByteCounter({});
+        expect(counter.snapshot()).toEqual({ total: 0, byHost: {} });
+        counter.stop();
     });
 });

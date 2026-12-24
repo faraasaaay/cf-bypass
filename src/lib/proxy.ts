@@ -267,12 +267,20 @@ export function proxyCacheKey(host: string, p: ProxyConfig, session: string | un
 export const _internals = { splitUsername, joinUsername, hostSessionId };
 
 /**
- * Contexts are reused per (proxy server, session) so a sticky session keeps
- * one network context across solves: no fresh context startup (a few Google
+ * Contexts are reused per (proxy server, login) so every solve through the
+ * same proxy login shares one warm network context: the HTTP cache stays warm
+ * (Cloudflare's turnstile bootstrap is ~350 KB-1.5 MB on a cold context), the
+ * keep-alive tunnels to challenges.cloudflare.com are reused (no 407
+ * round-trip per solve), and there is no fresh-context startup (a few Google
  * background CONNECTs per context — headed Chrome makes them even with
- * --disable-background-networking), fewer 407 challenges, and the exit-IP
- * cookie jar survives between solves on that session. Closed contexts are
- * dropped and re-created; the map is bounded and idle entries are evicted.
+ * --disable-background-networking).
+ *
+ * Sharing across sessions of the same login is safe: the clearance/token the
+ * API returns is read from the response, not from the jar; a stale
+ * cf_clearance for a different exit IP is simply re-challenged by Cloudflare.
+ * Different logins get their own context (credentials are per context in
+ * Chromium). Closed contexts are dropped and re-created; the map is bounded
+ * and idle entries are evicted.
  */
 interface PooledContext {
     context: any;
@@ -283,7 +291,10 @@ const MAX_PROXY_CONTEXTS = 8;
 let proxyContextsSweeper: ReturnType<typeof setInterval> | null = null;
 
 function contextKey(session: ProxySession): string {
-    return `${session.server}|${session.session ?? ''}|${session.username}`;
+    // The login WITHOUT its sessid/sessttl/cr/anon parameters: one context per
+    // server + login so sessions share the warm HTTP cache and tunnels.
+    const base = session.config.username ? splitUsername(session.config.username).base : '';
+    return `${session.server}|${base}`;
 }
 
 /** Close contexts idle for longer than `idleMs`, and keep the map bounded. */

@@ -26,6 +26,8 @@
 // hosts are aborted (as in IUAM): the widget does not need them and the page
 // behind the gate can be heavy.
 
+import { attachByteCounter } from '../metrics';
+
 export interface TurnstilePageData {
     domain: string;
     siteKey?: string;
@@ -46,12 +48,17 @@ export interface TurnstilePageResult {
     user_agent: string;
     cookies: unknown[];
     elapsed: string;
+    /** Wire bytes seen by this solve (CDP encodedDataLength), by host. */
+    bytes?: import('../metrics').ByteCounts;
+    /** Timing breakdown in ms: goto, then token wait. */
+    timing?: { goto_ms: number; token_ms: number };
 }
 
 async function turnstilePage(data: TurnstilePageData, page: any, opts: SolveOptions = {}): Promise<TurnstilePageResult> {
     if (!data.domain) throw new Error('Missing domain/url parameter');
 
     const startTime = Date.now();
+    const timing = { goto_ms: 0, token_ms: 0 };
     const budgetMs = (global as any).timeOut || 60000;
     const remaining = opts.deadline !== undefined ? opts.deadline - Date.now() : budgetMs;
     const timeout = Math.max(1, Math.min(budgetMs, remaining));
@@ -66,6 +73,7 @@ async function turnstilePage(data: TurnstilePageData, page: any, opts: SolveOpti
     let onRequest: ((request: any) => Promise<void>) | null = null;
     let onResponse: ((response: any) => void) | null = null;
     let initScriptId: string | null = null;
+    let bytes: ReturnType<typeof attachByteCounter> | null = null;
 
     let clearance: string | null = null;
     let userAgent = '';
@@ -75,8 +83,12 @@ async function turnstilePage(data: TurnstilePageData, page: any, opts: SolveOpti
         // listens for the page's own `turnstile-token` message and stores it
         // on `window`. Nothing polls the DOM from inside the page: an in-page
         // setInterval reading the widget's input distracted the widget and
-        // the token never arrived (observed on this target); polling from
-        // outside at a slow pace does not.
+        // the token never arrived (observed on this target).
+        //
+        // `__ptTokReady` is a plain flag so the Node side can wait with
+        // `waitForFunction` (100 ms polling inside the renderer) and return the
+        // instant the token lands, instead of an external evaluate every 2 s
+        // that adds up to that much latency to every solve.
         //
         // The returned script id is removed in `finally`: a pooled page must
         // not accumulate one init script per past solve (each new navigation
@@ -84,10 +96,12 @@ async function turnstilePage(data: TurnstilePageData, page: any, opts: SolveOpti
         initScriptId = await page.evaluateOnNewDocument(() => {
             const w = window as any;
             w.__ptTokMsg = '';
+            w.__ptTokReady = false;
             window.addEventListener('message', (e: any) => {
                 try {
                     if (e.data && e.data.type === 'turnstile-token' && typeof e.data.token === 'string' && e.data.token) {
                         w.__ptTokMsg = e.data.token;
+                        w.__ptTokReady = true;
                     }
                 } catch { }
             }, true);
@@ -115,6 +129,11 @@ async function turnstilePage(data: TurnstilePageData, page: any, opts: SolveOpti
 
                 if (type === 'image' || type === 'stylesheet' || type === 'font' || type === 'media') {
                     await request.abort();
+                } else if (host === 'brunhild.challenges.cloudflare.com') {
+                    // Alternate CF challenge edge. Observed on the real target:
+                    // attempts to it cost a proxy tunnel and return 0 bytes /
+                    // NO_HOST_CONNECTION — the widget completes without it.
+                    await request.abort();
                 } else if (
                     host === targetHost ||
                     host.endsWith(`.${targetHost}`) ||
@@ -131,37 +150,70 @@ async function turnstilePage(data: TurnstilePageData, page: any, opts: SolveOpti
         page.on('response', onResponse);
         await page.setRequestInterception(true);
         page.on('request', onRequest);
+        // Block the static heavy/irrelevant resource classes in Chrome's network
+        // stack (before any proxy tunnel opens) instead of pausing each one
+        // through the CDP interception handler above: fewer round-trips, and
+        // nothing of these types is needed by the challenge page.
+        try {
+            // Use the page's own CDP connection (the one Puppeteer uses for
+            // interception), so the blocklist applies to this target.
+            const cdp = typeof page._client === 'function' ? page._client() : await page.createCDPSession();
+            await cdp.send('Network.enable');
+            await cdp.send('Network.setBlockedURLs', {
+                urls: [
+                    '*.png', '*.png?*', '*.jpg', '*.jpg?*', '*.jpeg', '*.jpeg?*', '*.gif', '*.gif?*',
+                    '*.webp', '*.webp?*', '*.avif', '*.avif?*', '*.svg', '*.svg?*', '*.ico',
+                    '*.woff', '*.woff?*', '*.woff2', '*.woff2?*', '*.ttf', '*.otf',
+                    '*.mp4', '*.webm', '*.m3u8',
+                    '*brunhild.challenges.cloudflare.com*',
+                ],
+            });
+        } catch { }
+        bytes = attachByteCounter(page);
+        const gotoStart = Date.now();
         await page.goto(data.domain, { waitUntil: 'domcontentloaded', timeout });
+        timing.goto_ms = Date.now() - gotoStart;
 
         // Wait for the widget's token. Two capture points: the page's own
         // `turnstile-token` message (stored by the init hook) and the hidden
         // `cf-turnstile-response` input the widget fills.
         //
-        // Read at a 2 s cadence from Node rather than an in-page interval:
-        // tight polling (or an in-page DOM poll) kept the widget from
-        // completing on this target, and a 2 s external read does not (token
-        // arrives in ~2-4 s headed). Each read is a single evaluate, so a
-        // solve that never completes costs one round-trip every 2 s instead of
-        // a tight loop.
-        const deadline = Date.now() + timeout;
+        // `waitForFunction` polls inside the renderer (100 ms) and resolves the
+        // moment either shows up — no CDP round-trip per poll and no up-to-2s
+        // dead time at the end of a solve. Each wait is bounded to ~1 s and
+        // falls back to a single `evaluate`, so a page that navigates itself
+        // after load (observed: a Next.js page reloads once) destroys one wait
+        // but the next iteration just re-arms on the new document. The read is
+        // passive (it never touches the widget), so the short poll is safe.
+        const deadline = startTime + timeout;
+        const tokenStart = Date.now();
+        const readToken = () => {
+            const w = window as any;
+            const i = document.querySelector('input[name="cf-turnstile-response"]') as HTMLInputElement | null;
+            const v = (i && i.value) || w.__ptTokMsg || '';
+            return v && v.length >= 10 ? v : null;
+        };
         let token = '';
-        while (Date.now() < deadline) {
-            await new Promise((r) => setTimeout(r, Math.min(2000, Math.max(0, deadline - Date.now()))));
-            let v: { input: string; message: string } = { input: '', message: '' };
+        while (Date.now() < deadline && !token) {
             try {
-                v = await page.evaluate(() => {
-                    const w = window as any;
-                    const i = document.querySelector('input[name="cf-turnstile-response"]') as HTMLInputElement | null;
-                    return {
-                        input: (i && i.value) || w.__ptTokInput || '',
-                        message: w.__ptTokMsg || '',
-                    };
+                const handle = await page.waitForFunction(readToken, {
+                    timeout: Math.min(1000, Math.max(1, deadline - Date.now())),
+                    polling: 100,
                 });
-            } catch { }
-            token = (v && (v.input || v.message)) || '';
-            if (token && token.length >= 10) break;
-            token = '';
+                token = (await handle.jsonValue()) || '';
+                if (token) break;
+            } catch {
+                // (bounded 1 s) no token yet or the document changed under us
+            }
+            try {
+                const v = await page.evaluate(readToken);
+                if (v) token = String(v);
+            } catch {
+                // navigation in progress: retry shortly
+            }
+            if (!token) await new Promise((r) => setTimeout(r, 50));
         }
+        timing.token_ms = Date.now() - tokenStart;
         if (!token) throw new Error(`Timeout: turnstile-page solve exceeded ${(timeout / 1000)}s`);
 
         const cookies: unknown[] = await page.cookies().catch(() => []);
@@ -171,10 +223,13 @@ async function turnstilePage(data: TurnstilePageData, page: any, opts: SolveOpti
             user_agent: userAgent,
             cookies: cookies || [],
             elapsed: ((Date.now() - startTime) / 1000).toFixed(2) + 's',
+            bytes: bytes ? bytes.snapshot() : undefined,
+            timing,
         };
     } finally {
         if (onRequest) page.off('request', onRequest);
         if (onResponse) page.off('response', onResponse);
+        if (bytes) bytes.stop();
         if (initScriptId) {
             await page.removeScriptToEvaluateOnNewDocument?.(initScriptId).catch(() => { });
         }

@@ -129,6 +129,23 @@ async function cloudflare(data: CloudflareData, page: any, opts: SolveOptions = 
             page.on('response', onResponse);
             page.setRequestInterception(true)
                 .then(() => page.on('request', onRequest))
+                .then(async () => {
+                    // Block the heavy static classes in Chrome's network stack
+                    // (never open a proxy tunnel for them) instead of pausing
+                    // each one through the CDP interception handler.
+                    try {
+                        const cdp = typeof page._client === 'function' ? page._client() : await page.createCDPSession();
+                        await cdp.send('Network.enable');
+                        await cdp.send('Network.setBlockedURLs', {
+                            urls: [
+                                '*.png', '*.png?*', '*.jpg', '*.jpg?*', '*.jpeg', '*.jpeg?*', '*.gif', '*.gif?*',
+                                '*.webp', '*.webp?*', '*.avif', '*.avif?*', '*.svg', '*.svg?*', '*.ico',
+                                '*.woff', '*.woff?*', '*.woff2', '*.woff2?*', '*.ttf', '*.otf',
+                                '*.mp4', '*.webm', '*.m3u8',
+                            ],
+                        });
+                    } catch { }
+                })
                 .then(() => page.goto(data.domain, { waitUntil: 'domcontentloaded', timeout }))
                 .catch((e: Error) => finish(e));
         });

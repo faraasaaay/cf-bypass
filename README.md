@@ -67,10 +67,10 @@ The server starts on `http://localhost:8742`.
 | `CHROME_PATH` | auto | Path to the Chrome/Chromium binary (chrome-launcher) |
 | `DISABLE_EXTRA_FLAGS` | `0` | `1` drops the extra CPU flags (`--disable-gpu --disable-software-rasterizer` and the Google background-service features). Use if a challenge stops clearing and you want the original flag set |
 | `PROXY_STICKY` | `1` | Reuse one sticky exit (DataImpulse `sessid`) per host+proxy instead of a fresh exit per solve |
-| `PROXY_SESSION_TTL_MIN` | `15` | Sticky session TTL sent as `sessttl` (minutes; DataImpulse allows 1–120) |
-| `PROXY_ROTATE_AFTER` | `2` | Rotate to a fresh `sessid` (new exit IP) after this many solves on one slot |
+| `PROXY_SESSION_TTL_MIN` | `30` | Sticky session TTL sent as `sessttl` (minutes; DataImpulse allows 1–120) |
+| `PROXY_ROTATE_AFTER` | `6` | Rotate to a fresh `sessid` (new exit IP) after this many solves on one slot. A fresh session means a cold browser context (Turnstile's bundle is re-downloaded) — keep this high unless the exit is burned |
 | `PROXY_COOLDOWN_MIN` | `15` | After a failed solve, retire that session id for this many minutes |
-| `PROXY_REUSE_CONTEXT` | `1` | Reuse the browser context (and its connections/cookies) for a sticky session across solves — saves per-solve 407 round-trips and Google background CONNECTs |
+| `PROXY_REUSE_CONTEXT` | `1` | Reuse one browser context per (proxy server, login) across solves and sessions — keeps the HTTP cache warm (the Turnstile bundle is served from cache, 0 proxy bytes) and the keep-alive tunnels open (no 407 per solve) |
 | `PROXY_CONTEXT_IDLE_MS` | `120000` | Close an idle pooled proxy context after this many ms |
 
 > **Proxy rotation vs sticky (important).** A Cloudflare challenge/page solve
@@ -81,11 +81,22 @@ The server starts on `http://localhost:8742`.
 > (the caller's own `__cr.us` etc. are preserved; an explicit
 > `"session": "..."` or a `sessid` already in the username is used verbatim).
 > Default policy: one sticky session per host+proxy, reused for
-> `PROXY_ROTATE_AFTER` solves or until it fails, then rotated; one-page
-> context per (proxy, session) is reused so the exit IP stays the same. If you
-> have the provider's port-based sticky product (DataImpulse ports
-> 10000–20000), pass that port; no `sessid` is needed then (the solver still
-> pins one session id so the clearance cache matches).
+> `PROXY_ROTATE_AFTER` solves or until it fails, then rotated. The browser
+> context is shared per (proxy server, login), so the HTTP cache and tunnels
+> stay warm when the session rotates — a fresh exit then costs one new tunnel,
+> not a re-download of Cloudflare's client. If you have the provider's
+> port-based sticky product (DataImpulse ports 10000–20000), pass that port; no
+> `sessid` is needed then (the solver still pins one session id so the clearance
+> cache matches).
+>
+> **Where the proxy bytes go** (measured on the real challenge page): the target
+> HTML is ~48 KB, while `challenges.cloudflare.com` (Turnstile loader + bundle
+> + challenge payloads) is ~1.5 MB on a cold context. Most of that is cached
+> after the first solve in a context, so the repeat solve only transfers the
+> dynamic challenge payload. `POST /cloudflare` / `POST /solve` for
+> `turnstile-page` now also return `timing` (`goto_ms`, `token_ms`) and
+> `bytes` (`total`, `by_host` — CDP `encodedDataLength`, compressed wire bytes),
+> and `GET /stats` shows the last solve's numbers in `last_solve`.
 
 ---
 

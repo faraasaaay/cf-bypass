@@ -246,25 +246,26 @@ describe('proxy routing', () => {
         expect(calls.closed.length).toBe(pagesBefore + 1);
         // page authenticated with the DataImpulse-style username (sessid + sessttl)
         const auth = calls.auth.at(-1);
-        expect(auth.creds.username).toMatch(/^login__sessid\.[a-z0-9]+;sessttl\.15$/);
+        expect(auth.creds.username).toMatch(/^login__sessid\.[a-z0-9]+;sessttl\.30$/);
         expect(auth.creds.password).toBe('pw');
         // response echoes non-secret proxy identity
         expect(r.json.proxy.host).toBe('gw.dataimpulse.com');
         expect(r.json.proxy.session).toBeTruthy();
     });
 
-    test('a sticky session reuses its browser context across solves (no new context, no new 407)', async () => {
+    test('the same proxy login shares one warm browser context (even across sessions)', async () => {
         const body = {
             mode: 'turnstile', domain: 'https://ctx2.example', siteKey: 'K',
             proxy: { host: 'gw.dataimpulse.com', port: 823, username: 'login', password: 'pw' },
         };
         const before = calls.contexts.filter((c) => c.opened).length;
         const a = await post('/cloudflare', body);
-        const b = await post('/cloudflare', body);
-        expect(a.json.proxy.session).toBe(b.json.proxy.session);
-        // only one context opened for both solves of the same session
-        expect(calls.contexts.filter((c) => c.opened).length).toBe(before + 1);
-        // both pages were still authenticated (credentials are set per page)
+        const b = await post('/cloudflare', { ...body, rotate: true });
+        // both solves share one context for this server+login (the HTTP cache
+        // and tunnels stay warm; rotate only changes the session id)
+        expect(calls.contexts.filter((c) => c.opened).length).toBe(before);
+        expect(a.json.proxy.session).not.toBe(b.json.proxy.session);
+        // every page still gets its own authenticate call with the session username
         expect(calls.auth.length).toBeGreaterThanOrEqual(2);
     });
 

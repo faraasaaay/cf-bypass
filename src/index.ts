@@ -172,6 +172,23 @@ let proxiedSolves = 0;
 let rotations = 0;
 const startedAt = Date.now();
 
+// Last solve's wire bytes / timing (for /stats) and a running average.
+let lastSolve: {
+  bytes_total?: number;
+  bytes_by_host?: Record<string, { bytes: number; requests: number }>;
+  timing?: { goto_ms: number; token_ms: number };
+  elapsed_ms?: number;
+} = {};
+
+function recordSolveMetrics(result: any): void {
+  lastSolve = {
+    bytes_total: result?.bytes?.total,
+    bytes_by_host: result?.bytes?.byHost,
+    timing: result?.timing,
+    elapsed_ms: result?.timing ? result.timing.goto_ms + result.timing.token_ms : undefined,
+  };
+}
+
 // Per host + proxy-base session state for rotating residential proxies.
 // One entry keeps the session id that currently owns the host's exit IP, how
 // many solves it has done, and when a failed session can be used again.
@@ -384,6 +401,7 @@ app.get("/stats", (_req: Request, res: Response) => {
     cache_entries: clearanceCache.size,
     sticky_slots: stickyByHost.size,
     proxy_contexts: proxyContextCount(),
+    last_solve: lastSolve,
     rss_mb: rssMb(),
     uptime_ms: Date.now() - startedAt,
   });
@@ -508,6 +526,7 @@ app.post("/solve", async (req: Request, res: Response): Promise<any> => {
         turnstilePage({ domain: url } as any, page, { deadline: admitted.deadline }),
       );
       const result = out.result;
+      recordSolveMetrics(result);
       successSolves++;
       return res.json({
         token: result.token,
@@ -518,6 +537,8 @@ app.post("/solve", async (req: Request, res: Response): Promise<any> => {
         solve_time_ms: Date.now() - startTime,
         error: null,
         ...(out.proxy ? { proxy: proxyInfo(out.proxy) } : {}),
+        ...(result.timing ? { timing: result.timing } : {}),
+        ...(result.bytes ? { bytes: { total: result.bytes.total, by_host: result.bytes.byHost } } : {}),
       });
     } else if (sitekey) {
       // Synthetic-widget solve: the widget calls challenges.cloudflare.com and
@@ -725,6 +746,7 @@ app.post("/cloudflare", async (req: Request, res: Response): Promise<any> => {
         turnstilePage({ domain: data.domain } as any, page, { deadline: admitted.deadline }),
       );
       const r = out.result;
+      recordSolveMetrics(r);
       result = {
         code: 200,
         token: r.token,
@@ -735,6 +757,8 @@ app.post("/cloudflare", async (req: Request, res: Response): Promise<any> => {
         url: "https://cantarellasolver.me",
       };
       if (out.proxy) result.proxy = proxyInfo(out.proxy);
+      if (r.timing) result.timing = r.timing;
+      if (r.bytes) result.bytes = { total: r.bytes.total, by_host: r.bytes.byHost };
     }
     if (result.code === 200) successSolves++;
     else failedSolves++;

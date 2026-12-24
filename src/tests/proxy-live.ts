@@ -27,6 +27,7 @@ const TARGET = 'https://lyrics.api.dacubeking.com/challenge';
 
 let proxyProc: any;
 let serverProc: any;
+let pageProc: any;
 let failures = 0;
 
 function check(name: string, cond: boolean, detail = '') {
@@ -64,13 +65,25 @@ async function post(p: string, body: any) {
 }
 
 async function mockLog(): Promise<string[]> {
-    return await (await fetch(`http://127.0.0.1:${MOCK_PORT + 1}/__log`)).json();
+    const raw = await (await fetch(`http://127.0.0.1:${MOCK_PORT + 1}/__log`)).json();
+    // The mock returns structured entries {line, host, bytes, at}; older shape is a string.
+    return raw.map((e: any) => (typeof e === 'string' ? e : e.line));
 }
+async function stats(): Promise<any> {
+    return await (await fetch(`http://127.0.0.1:${MOCK_PORT + 1}/__stats`)).json();
+}
+async function reset(): Promise<void> {
+    await fetch(`http://127.0.0.1:${MOCK_PORT + 1}/__reset`);
+}
+function kb(n: number): string { return Math.round((n || 0) / 1024) + ' KB'; }
 
 async function main() {
     console.log('starting mock proxy...');
     proxyProc = start(['run', 'src/tests/mock-proxy.ts', String(MOCK_PORT)], {}, 'mock');
     await waitHttp(`http://127.0.0.1:${MOCK_PORT + 1}/__log`);
+    console.log('starting local widget test page...');
+    pageProc = start(['run', 'src/tests/test-page.ts', '8901'], {}, 'page');
+    await waitHttp('http://127.0.0.1:8901/turnstile-test.html');
 
     console.log('starting solver...');
     serverProc = start(['run', 'src/index.ts'], {
@@ -84,6 +97,17 @@ async function main() {
         await new Promise((r) => setTimeout(r, 500));
     }
     console.log('health:', JSON.stringify(await (await fetch(BASE + '/health')).json()));
+
+    // 0) wrong password FIRST: it must fail on a fresh context (proves auth is
+    // enforced). Once a valid solve has happened, the shared warm context keeps
+    // Chrome's cached proxy auth for the same login, so ordering matters.
+    console.log('\n=== 0. proxied turnstile with WRONG password (expect failure, fresh context) ===');
+    const c0 = await post('/cloudflare', {
+        mode: 'turnstile', domain: 'https://wrongpw.example/', siteKey: SITEKEY,
+        proxy: { host: '127.0.0.1', port: MOCK_PORT, username: 'login', password: 'wrong' },
+    });
+    console.log(c0.status, JSON.stringify(c0.json).slice(0, 200), c0.ms + 'ms');
+    check('wrong proxy password fails', c0.status !== 200 || !c0.json.token);
 
     // 1) no proxy
     console.log('\n=== 1. no-proxy turnstile (always-pass key) ===');
@@ -109,17 +133,6 @@ async function main() {
     check('response echoes proxy host+session (no credentials)', b.json.proxy?.host === '127.0.0.1' && !!b.json.proxy?.session && b.json.proxy?.password === undefined);
     check('proxy saw CONNECT to challenges.cloudflare.com', log.some((l) => l.includes('CONNECT challenges.cloudflare.com:443') && l.includes('auth=ok')));
 
-    // 3) wrong password: must fail (proves auth is enforced). Use a fresh host
-    // so this gets its own session + context (a reused context keeps Chrome's
-    // cached proxy auth for the earlier correct credentials).
-    console.log('\n=== 3. proxied turnstile with WRONG password (expect failure, fresh host) ===');
-    const c = await post('/cloudflare', {
-        mode: 'turnstile', domain: 'https://wrongpw.example/', siteKey: SITEKEY,
-        proxy: { host: '127.0.0.1', port: MOCK_PORT, username: 'login', password: 'wrong' },
-    });
-    console.log(c.status, JSON.stringify(c.json).slice(0, 200), c.ms + 'ms');
-    check('wrong proxy password fails', c.status !== 200 || !c.json.token);
-
     // 4) sticky session reuse / rotate: two solves through the mock
     console.log('\n=== 4. sticky session + rotate ===');
     const p = { host: '127.0.0.1', port: MOCK_PORT, username: 'login', password: 'secret' };
@@ -130,7 +143,31 @@ async function main() {
     check('same host+proxy reuses the sticky session', d1.json.proxy?.session === d2.json.proxy?.session);
     check('rotate gives a new session', d3.json.proxy?.session && d3.json.proxy?.session !== d1.json.proxy?.session);
 
-    // 5) optional real target through DataImpulse
+    // 5) turnstile-page mode through the mock proxy against our own minimal
+    // page that renders the always-pass Turnstile widget the same way the real
+    // challenge page does (postMessage token + hidden input).
+    console.log('\n=== 5. turnstile-page via proxy (local always-pass widget page) ===');
+    const TP_PAGE = 'http://127.0.0.1:8901/turnstile-test.html';
+    await reset();
+    const tp1 = await post('/cloudflare', { mode: 'turnstile-page', domain: TP_PAGE, proxy: p });
+    console.log('turnstile-page 1:', tp1.status, JSON.stringify(tp1.json).slice(0, 400), tp1.ms + 'ms');
+    check('turnstile-page returns a token through the proxy', tp1.status === 200 && !!tp1.json.token);
+    check('turnstile-page reports timing + bytes', !!(tp1.json.timing && tp1.json.bytes));
+    if (tp1.json.bytes) {
+        console.log('  bytes by host:', JSON.stringify(tp1.json.bytes.by_host));
+        check('bytes are attributed to host(s)', Object.keys(tp1.json.bytes.by_host || {}).length > 0);
+        check('challenges.cloudflare.com is among the hosts', 'challenges.cloudflare.com' in (tp1.json.bytes.by_host || {}));
+    }
+    if (tp1.json.timing) console.log('  timing:', JSON.stringify(tp1.json.timing));
+    const tp1mock = await stats();
+    console.log('  mock proxy total:', kb(tp1mock.total));
+    const tp2 = await post('/cloudflare', { mode: 'turnstile-page', domain: TP_PAGE, proxy: p });
+    console.log('turnstile-page 2 (warm):', tp2.status, tp2.ms + 'ms', 'bytes total', tp2.json.bytes?.total);
+    check('warm repeat solve is not slower than cold', tp2.ms <= tp1.ms + 1500);
+    const tp1b = await post('/cloudflare', { mode: 'turnstile', domain: TP_PAGE, siteKey: SITEKEY, proxy: p });
+    console.log('turnstile (synthetic) via proxy:', tp1b.status, tp1b.ms + 'ms');
+
+    // 6) optional real target through DataImpulse
     if (process.env.PROXY_HOST && process.env.PROXY_PORT) {
         console.log('\n=== 5. real target through DataImpulse proxy ===');
         const dp = {
@@ -161,7 +198,7 @@ async function main() {
 main()
     .catch((e) => { console.error('FAILED:', e); failures++; })
     .finally(async () => {
-        for (const p of [serverProc, proxyProc]) {
+        for (const p of [serverProc, proxyProc, pageProc]) {
             try { p?.kill('SIGKILL'); } catch { }
         }
         await new Promise((r) => setTimeout(r, 500));
