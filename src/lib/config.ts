@@ -71,10 +71,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         disableXvfb: boolEnv(env, 'DISABLE_XVFB', false),
         proxySessionTtlMin: Math.max(1, Math.min(120, intEnv(env, ['PROXY_SESSION_TTL_MIN'], 30))),
         proxySticky: boolEnv(env, 'PROXY_STICKY', true),
-        // A fresh session means a fresh browser context: the Turnstile bundle is
-        // re-downloaded (~1.5 MB on the real challenge page) and each host pays
-        // a 407 round-trip. Keep a working exit for several solves instead.
-        proxyRotateAfter: Math.max(1, Math.min(10, intEnv(env, ['PROXY_ROTATE_AFTER'], 6))),
+        // 0 = keep a working session until it fails or its sessttl is nearly
+        // spent (rotating on a count threw away a good exit after 6 solves and
+        // then landed on bad exits). A positive value caps solves per session.
+        proxyRotateAfter: Math.max(0, Math.min(10, intEnv(env, ['PROXY_ROTATE_AFTER'], 0))),
         proxyCooldownMin: Math.max(1, intEnv(env, ['PROXY_COOLDOWN_MIN'], 15)),
         proxyContextIdleMs: Math.max(0, intEnv(env, ['PROXY_CONTEXT_IDLE_MS'], 120000)),
         proxyReuseContext: boolEnv(env, 'PROXY_REUSE_CONTEXT', true),

@@ -167,6 +167,18 @@ async function main() {
     const tp1b = await post('/cloudflare', { mode: 'turnstile', domain: TP_PAGE, siteKey: SITEKEY, proxy: p });
     console.log('turnstile (synthetic) via proxy:', tp1b.status, tp1b.ms + 'ms');
 
+    // 5b) fail fast on a widget error (600010) + retry on a fresh exit. The
+    // page posts turnstile-error 600010 after 1 s; with a 25 s TIMEOUT the
+    // old code waited for the full 25 s and never retried. Now: two attempts
+    // of ~1 s each, and the error message names 600010.
+    console.log('\n=== 5b. widget 600010 -> fail fast + retry on a fresh exit ===');
+    const ERR_PAGE = 'http://127.0.0.1:8901/turnstile-error.html';
+    const errCall = await post('/cloudflare', { mode: 'turnstile-page', domain: ERR_PAGE, proxy: p });
+    console.log('error page:', errCall.status, errCall.ms + 'ms', JSON.stringify(errCall.json).slice(0, 200));
+    check('600010 fails fast (not at the 25 s timeout)', errCall.status !== 200 && errCall.ms < 12000);
+    check('error names the widget code', String(errCall.json.message || '').includes('600010'));
+    check('retry happened and ran a second page', errCall.ms >= 1500);
+
     // 6) optional real target through DataImpulse
     if (process.env.PROXY_HOST && process.env.PROXY_PORT) {
         console.log('\n=== 5. real target through DataImpulse proxy ===');

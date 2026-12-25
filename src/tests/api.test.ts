@@ -281,6 +281,21 @@ describe('proxy routing', () => {
         expect(c.json.proxy.session).not.toBe(a.json.proxy.session);
     });
 
+    test('a working session is kept across many solves (no count-based rotation)', async () => {
+        // PROXY_ROTATE_AFTER defaults to 0: a session is reused until it fails
+        // or its sessttl window is nearly over, not dropped after N solves.
+        const body = {
+            mode: 'turnstile', domain: 'https://keep.example', siteKey: 'K',
+            proxy: { host: 'gw.dataimpulse.com', port: 823, username: 'login', password: 'pw' },
+        };
+        const sessions = new Set<string>();
+        for (let i = 0; i < 8; i++) {
+            const r = await post('/cloudflare', body);
+            if (r.json.proxy?.session) sessions.add(r.json.proxy.session);
+        }
+        expect(sessions.size).toBe(1);
+    });
+
     test('a caller-supplied session is used verbatim and never rotated', async () => {
         const body = {
             mode: 'turnstile', domain: 'https://pinned.example', siteKey: 'K',

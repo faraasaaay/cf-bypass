@@ -162,7 +162,7 @@ describe('loadConfig', () => {
         const c = loadConfig({} as any);
         expect(c.proxySessionTtlMin).toBe(30);
         expect(c.proxySticky).toBe(true);
-        expect(c.proxyRotateAfter).toBe(6);
+        expect(c.proxyRotateAfter).toBe(0); // TTL/failure based; no count cap
         expect(c.proxyCooldownMin).toBe(15);
 
         const d = loadConfig({

@@ -191,10 +191,12 @@ function recordSolveMetrics(result: any): void {
 
 // Per host + proxy-base session state for rotating residential proxies.
 // One entry keeps the session id that currently owns the host's exit IP, how
-// many solves it has done, and when a failed session can be used again.
+// many solves it has done, when it was created (its sessttl window), and when
+// a failed session can be used again.
 interface StickyState {
   session: string;
   solves: number;
+  createdAt: number;
   cooldownUntil: number;
 }
 const stickyByHost = new Map<string, StickyState>();
@@ -241,9 +243,18 @@ function resolveSession(
   const now = Date.now();
   if (config.proxySticky && !rotate) {
     const live = stickyByHost.get(key);
-    if (live && live.solves < config.proxyRotateAfter && live.cooldownUntil <= now) {
-      live.solves++;
-      return { session: live.session, pinned: false };
+    if (live && live.cooldownUntil <= now) {
+      const ttlMin = p.sessionTtlMin ?? config.proxySessionTtlMin;
+      // The exit's own TTL is `sessttl`; rotate a little before it expires so
+      // the solve is not racing the provider's IP change. `rotateAfter` > 0
+      // caps solves per session; 0 keeps a working session until it fails
+      // (cool-down) or expires.
+      const expired = now - live.createdAt > ttlMin * 60_000 - 60_000;
+      const countCap = config.proxyRotateAfter > 0 && live.solves >= config.proxyRotateAfter;
+      if (!expired && !countCap) {
+        live.solves++;
+        return { session: live.session, pinned: false };
+      }
     }
   }
 
@@ -253,7 +264,7 @@ function resolveSession(
     const first = stickyByHost.keys().next().value;
     if (first !== undefined) stickyByHost.delete(first);
   }
-  stickyByHost.set(key, { session, solves: 1, cooldownUntil: 0 });
+  stickyByHost.set(key, { session, solves: 1, createdAt: now, cooldownUntil: 0 });
   if (rotate && !sessionOpt) rotations++;
   return { session, pinned: false };
 }
@@ -284,12 +295,12 @@ async function runSolve<T>(
   proxy: ProxyConfig | undefined,
   resolved: { session: string | undefined; pinned: boolean },
   deadline: number,
-  fn: (page: any, proxy?: ProxyConfig, session?: string) => Promise<T>,
+  fn: (page: any, attemptDeadline: number) => Promise<T>,
 ): Promise<{ result: T; proxy?: ProxySession; retried: boolean }> {
   if (!proxy) {
     const page = await getPage();
     try {
-      return { result: await fn(page, undefined, undefined), retried: false };
+      return { result: await fn(page, deadline), retried: false };
     } finally {
       await closePage(page);
     }
@@ -297,8 +308,13 @@ async function runSolve<T>(
 
   proxiedSolves++;
   const ttlMin = proxy.sessionTtlMin ?? config.proxySessionTtlMin;
-  /** Run one attempt with the given session id. */
-  const attempt = async (sessionId: string | undefined) => {
+  /**
+   * Run one attempt with the given session id, bounded by `attemptDeadline`.
+   * The endpoint maps the passed `deadline` to an absolute cut-off; to give a
+   * failed exit a real retry within one request, the first attempt gets a
+   * shorter deadline and the retry the rest (see below).
+   */
+  const attempt = async (sessionId: string | undefined, attemptDeadline: number) => {
     // The builder renders the chosen id into the username (sessid/sessttl),
     // preserving any targeting parameters the caller already put there.
     const session = buildProxySession(
@@ -310,7 +326,7 @@ async function runSolve<T>(
       const result = await withProxyContext(
         browser,
         session,
-        (page) => fn(page, proxy, sessionId),
+        (page) => fn(page, attemptDeadline),
         { idleMs: config.proxyContextIdleMs, reuse: config.proxyReuseContext },
       );
       return { result, session };
@@ -320,8 +336,16 @@ async function runSolve<T>(
     }
   };
 
+  // Split the request budget so a retry has room: the first attempt may use
+  // all but ~5 s of the deadline (a working exit that takes 16.7 s of a 25 s
+  // request must not be cut off), and a bad exit that fails fast (600010) or
+  // times out leaves the remainder for one retry on a fresh exit.
+  const total = Math.max(1, deadline - Date.now());
+  const retryReserve = Math.min(5000, Math.max(2000, Math.round(total * 0.2)));
+  const firstDeadline = deadline - retryReserve;
+
   try {
-    const first = await attempt(resolved.session);
+    const first = await attempt(resolved.session, firstDeadline);
     return { result: first.result, proxy: first.session, retried: false };
   } catch (err: any) {
     const message = String(err?.message || "");
@@ -329,12 +353,12 @@ async function runSolve<T>(
     // there is still budget for another solve. A caller-pinned session is
     // never retried on a different exit.
     const remaining = deadline - Date.now();
-    if (resolved.pinned || !isProxyWorthyError(message) || remaining < 4000) throw err;
+    if (resolved.pinned || !isProxyWorthyError(message) || remaining < 2000) throw err;
     const fresh = newSessionId();
     const key = hostProxyBase(domain, proxy);
-    stickyByHost.set(key, { session: fresh, solves: 1, cooldownUntil: 0 });
+    stickyByHost.set(key, { session: fresh, solves: 1, createdAt: Date.now(), cooldownUntil: 0 });
     rotations++;
-    const second = await attempt(fresh);
+    const second = await attempt(fresh, deadline);
     return { result: second.result, proxy: second.session, retried: true };
   }
 }
@@ -522,8 +546,8 @@ app.post("/solve", async (req: Request, res: Response): Promise<any> => {
       // Challenge-page Turnstile: load the real page and read the token the
       // page's own widget produces (+ cf_clearance if it clears). Proxy, when
       // supplied, routes the whole solve through one sticky exit.
-      const out = await runSolve(url, proxy, resolved, admitted.deadline, (page) =>
-        turnstilePage({ domain: url } as any, page, { deadline: admitted.deadline }),
+      const out = await runSolve(url, proxy, resolved, admitted.deadline, (page, attemptDeadline) =>
+        turnstilePage({ domain: url } as any, page, { deadline: attemptDeadline }),
       );
       const result = out.result;
       recordSolveMetrics(result);
@@ -544,9 +568,9 @@ app.post("/solve", async (req: Request, res: Response): Promise<any> => {
       // Synthetic-widget solve: the widget calls challenges.cloudflare.com and
       // the fake document is served by request interception. No proxy is used
       // unless the caller supplied one; the default path is the data center IP.
-      const out = await runSolve(url, proxy, resolved, admitted.deadline, (page) =>
+      const out = await runSolve(url, proxy, resolved, admitted.deadline, (page, attemptDeadline) =>
         turnstile({ domain: url, siteKey: sitekey, action, cdata } as any, page, {
-          deadline: admitted.deadline,
+          deadline: attemptDeadline,
         }),
       );
       successSolves++;
@@ -581,8 +605,8 @@ app.post("/solve", async (req: Request, res: Response): Promise<any> => {
           cached: true,
         });
       }
-      const out = await runSolve(url, proxy, resolved, admitted.deadline, (page) =>
-        iuam({ domain: url } as any, page, { deadline: admitted.deadline }),
+      const out = await runSolve(url, proxy, resolved, admitted.deadline, (page, attemptDeadline) =>
+        iuam({ domain: url } as any, page, { deadline: attemptDeadline }),
       );
       const result = out.result;
       const cookies = (result.cookies || []).map((c: any) => ({
@@ -710,8 +734,8 @@ app.post("/cloudflare", async (req: Request, res: Response): Promise<any> => {
         result.elapsed = ((Date.now() - startTime) / 1000).toFixed(2) + "s";
         return res.status(200).json({ ...result, url: "https://cantarellasolver.me" });
       }
-      const out = await runSolve(data.domain, proxy, resolved, admitted.deadline, (page) =>
-        iuam({ domain: data.domain } as any, page, { deadline: admitted.deadline }),
+      const out = await runSolve(data.domain, proxy, resolved, admitted.deadline, (page, attemptDeadline) =>
+        iuam({ domain: data.domain } as any, page, { deadline: attemptDeadline }),
       );
       const r = out.result;
       if (r.cf_clearance) {
@@ -731,19 +755,19 @@ app.post("/cloudflare", async (req: Request, res: Response): Promise<any> => {
       result = { code: 200, ...r, url: "https://cantarellasolver.me" };
       if (out.proxy) result.proxy = proxyInfo(out.proxy);
     } else if (data.mode === "turnstile") {
-      const out = await runSolve(data.domain, proxy, resolved, admitted.deadline, (page) =>
+      const out = await runSolve(data.domain, proxy, resolved, admitted.deadline, (page, attemptDeadline) =>
         turnstile(
           { domain: data.domain, siteKey: data.siteKey, action: data.action, cdata: data.cdata } as any,
           page,
-          { deadline: admitted.deadline },
+          { deadline: attemptDeadline },
         ),
       );
       result = { code: 200, token: out.result, url: "https://cantarellasolver.me" };
       if (out.proxy) result.proxy = proxyInfo(out.proxy);
     } else {
       // turnstile-page
-      const out = await runSolve(data.domain, proxy, resolved, admitted.deadline, (page) =>
-        turnstilePage({ domain: data.domain } as any, page, { deadline: admitted.deadline }),
+      const out = await runSolve(data.domain, proxy, resolved, admitted.deadline, (page, attemptDeadline) =>
+        turnstilePage({ domain: data.domain } as any, page, { deadline: attemptDeadline }),
       );
       const r = out.result;
       recordSolveMetrics(r);

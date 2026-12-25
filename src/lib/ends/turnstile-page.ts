@@ -97,11 +97,19 @@ async function turnstilePage(data: TurnstilePageData, page: any, opts: SolveOpti
             const w = window as any;
             w.__ptTokMsg = '';
             w.__ptTokReady = false;
+            w.__ptTokErr = '';
             window.addEventListener('message', (e: any) => {
                 try {
-                    if (e.data && e.data.type === 'turnstile-token' && typeof e.data.token === 'string' && e.data.token) {
+                    if (!e.data) return;
+                    if (e.data.type === 'turnstile-token' && typeof e.data.token === 'string' && e.data.token) {
                         w.__ptTokMsg = e.data.token;
                         w.__ptTokReady = true;
+                    } else if (e.data.type === 'turnstile-error' && e.data.error !== undefined) {
+                        // The page's own error callback: the widget reported a
+                        // failure code (e.g. 600010 = bot/risk rejected on this
+                        // exit). Record it so the wait can fail fast instead of
+                        // spinning until the deadline on a dead exit.
+                        w.__ptTokErr = String(e.data.error);
                     }
                 } catch { }
             }, true);
@@ -187,13 +195,25 @@ async function turnstilePage(data: TurnstilePageData, page: any, opts: SolveOpti
         // passive (it never touches the widget), so the short poll is safe.
         const deadline = startTime + timeout;
         const tokenStart = Date.now();
+        // 600010 and the 300* family are Cloudflare's "bot behavior detected"
+        // codes: the exit is rejected for this challenge. Wait for a new exit
+        // instead of spending the rest of the budget on it.
+        const fatalError = (code: string): boolean => {
+            const c = String(code || '').trim();
+            return c === '600010' || /^300/.test(c);
+        };
         const readToken = () => {
             const w = window as any;
             const i = document.querySelector('input[name="cf-turnstile-response"]') as HTMLInputElement | null;
             const v = (i && i.value) || w.__ptTokMsg || '';
             return v && v.length >= 10 ? v : null;
         };
+        const readError = () => {
+            const w = window as any;
+            return w.__ptTokErr ? String(w.__ptTokErr) : '';
+        };
         let token = '';
+        let widgetError = '';
         while (Date.now() < deadline && !token) {
             try {
                 const handle = await page.waitForFunction(readToken, {
@@ -211,9 +231,19 @@ async function turnstilePage(data: TurnstilePageData, page: any, opts: SolveOpti
             } catch {
                 // navigation in progress: retry shortly
             }
+            if (!token) {
+                try {
+                    const err = await page.evaluate(readError);
+                    if (err && fatalError(err)) widgetError = err;
+                } catch { }
+            }
+            if (widgetError) break;
             if (!token) await new Promise((r) => setTimeout(r, 50));
         }
         timing.token_ms = Date.now() - tokenStart;
+        if (widgetError) {
+            throw new Error(`Turnstile error ${widgetError} (widget rejected this exit)`);
+        }
         if (!token) throw new Error(`Timeout: turnstile-page solve exceeded ${(timeout / 1000)}s`);
 
         const cookies: unknown[] = await page.cookies().catch(() => []);

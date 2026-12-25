@@ -68,7 +68,7 @@ The server starts on `http://localhost:8742`.
 | `DISABLE_EXTRA_FLAGS` | `0` | `1` drops the extra CPU flags (`--disable-gpu --disable-software-rasterizer` and the Google background-service features). Use if a challenge stops clearing and you want the original flag set |
 | `PROXY_STICKY` | `1` | Reuse one sticky exit (DataImpulse `sessid`) per host+proxy instead of a fresh exit per solve |
 | `PROXY_SESSION_TTL_MIN` | `30` | Sticky session TTL sent as `sessttl` (minutes; DataImpulse allows 1–120) |
-| `PROXY_ROTATE_AFTER` | `6` | Rotate to a fresh `sessid` (new exit IP) after this many solves on one slot. A fresh session means a cold browser context (Turnstile's bundle is re-downloaded) — keep this high unless the exit is burned |
+| `PROXY_ROTATE_AFTER` | `0` | `0` keeps a working session until it fails or its `sessttl` is nearly spent. A positive value rotates to a fresh `sessid` after that many solves. Rotating on a count drops a good exit and can land on bad ones — leave it 0 unless you want forced churn |
 | `PROXY_COOLDOWN_MIN` | `15` | After a failed solve, retire that session id for this many minutes |
 | `PROXY_REUSE_CONTEXT` | `1` | Reuse one browser context per (proxy server, login) across solves and sessions — keeps the HTTP cache warm (the Turnstile bundle is served from cache, 0 proxy bytes) and the keep-alive tunnels open (no 407 per solve) |
 | `PROXY_CONTEXT_IDLE_MS` | `120000` | Close an idle pooled proxy context after this many ms |
@@ -80,14 +80,23 @@ The server starts on `http://localhost:8742`.
 > solver appends `sessid.<id>;sessttl.<minutes>` to the proxy username itself
 > (the caller's own `__cr.us` etc. are preserved; an explicit
 > `"session": "..."` or a `sessid` already in the username is used verbatim).
-> Default policy: one sticky session per host+proxy, reused for
-> `PROXY_ROTATE_AFTER` solves or until it fails, then rotated. The browser
-> context is shared per (proxy server, login), so the HTTP cache and tunnels
-> stay warm when the session rotates — a fresh exit then costs one new tunnel,
-> not a re-download of Cloudflare's client. If you have the provider's
+> Default policy: one sticky session per host+proxy, kept until it fails (or
+> its `sessttl` window is nearly over) — a working exit is not dropped after a
+> fixed number of solves; `PROXY_ROTATE_AFTER` > 0 brings that cap back. The
+> browser context is shared per (proxy server, login), so the HTTP cache and
+> tunnels stay warm when the session rotates — a fresh exit then costs one new
+> tunnel, not a re-download of Cloudflare's client. If you have the provider's
 > port-based sticky product (DataImpulse ports 10000–20000), pass that port; no
 > `sessid` is needed then (the solver still pins one session id so the clearance
 > cache matches).
+>
+> **Failures**: a widget error `600010` (or `300*`) fails the attempt
+> immediately instead of waiting out the timeout, and the solve is retried once
+> on a fresh exit (the first attempt is capped at `TIMEOUT - ~5 s` so the retry
+> has budget; a caller-pinned `session` is never retried on another exit). The
+> failed session is cooled down for `PROXY_COOLDOWN_MIN` minutes. Give
+> `TIMEOUT` at least `40000` if you use a proxy: a slow-but-valid residential
+> exit can take 10–17 s and needs room for a retry.
 >
 > **Where the proxy bytes go** (measured on the real challenge page): the target
 > HTML is ~48 KB, while `challenges.cloudflare.com` (Turnstile loader + bundle
